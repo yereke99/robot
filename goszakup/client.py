@@ -2154,7 +2154,9 @@ class GoszakupClient:
                     inflight.add(task)
                     task.add_done_callback(inflight.discard)
                 try:
-                    await asyncio.wait_for(done.wait(), timeout=interval_s)
+                    await asyncio.wait_for(
+                        done.wait(), timeout=min(interval_s, max(0.0, deadline - loop.time())),
+                    )
                 except asyncio.TimeoutError:
                     pass
         finally:

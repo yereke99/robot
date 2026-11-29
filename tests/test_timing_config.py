@@ -664,6 +664,51 @@ def test_publication_timeout_still_reports_when_the_request_started():
     assert expected in trace.render()
 
 
+def test_scheduled_trace_reports_planned_t0_and_keeps_both_flow_phases():
+    trace = gz_timing.BidTrace()
+    token = gz_timing.current_trace.set(trace)
+    try:
+        gz_timing.trace_mark("schedule_t0", monotonic_s=trace.t0 + 4.0)
+        gz_timing.trace_mark("schedule_open_detected", monotonic_s=trace.t0 + 3.5)
+        gz_timing.trace_mark("schedule_open_detected", monotonic_s=trace.t0 + 4.5)
+    finally:
+        gz_timing.current_trace.reset(token)
+    trace.marks.extend([
+        (5.0, "t0"), (6.0, "lots_done"), (9.0, "docs_accepted"), (9.1, "docs_ready"),
+        (9.2, "t0"), (9.2, "resume_price"), (9.5, "gamma_start"), (11.0, "gamma_done"),
+        (11.0, "public_start"), (12.0, "public_done"),
+    ])
+    event = gz_timing.TraceEvent
+    trace.events.extend([
+        event(5.0, 1.0, "POST", "/ru/application/ajax_create_application/1", "200"),
+        event(7.0, 2.0, "POST", "/ru/application/ajax_docs_next/1/2", "200"),
+        event(9.5, 1.5, "GET", "/ru/application/priceoffers/1/2", "200"),
+        event(11.0, 1.0, "POST", "/ru/application/ajax_public_application/1/2", "200"),
+    ])
+
+    summary = trace.render_summary()
+    assert ("От планового T0 · открытие обнаружено -0.50 с · черновик готов +5.10 с "
+            "· начало шифрования +5.50 с · начало запроса публикации +7.00 с "
+            "· ответ портала +8.00 с") in summary
+    assert "Заявка и лоты · 1.00 с" in summary
+    assert "Цена · 1.50 с" in summary
+    report = trace.render()
+    assert "Начало запроса публикации через 7.50 с от обнаружения открытия" in report
+    assert "    0.00  schedule_open_detected" in report
+    assert "  t0\n" not in report
+    assert report.count("  flow_start\n") == 2
+
+
+def test_scheduled_trace_can_show_milestones_without_request_events():
+    trace = gz_timing.BidTrace()
+    trace.mark_at("schedule_t0", monotonic_s=trace.t0 - 2.0)
+    trace.mark_at("docs_ready", monotonic_s=trace.t0 + 1.0)
+
+    assert trace.render_summary() == "От планового T0 · черновик готов +3.00 с"
+    assert trace.render_summary(max_chars=10) == ""
+    assert "ДО ОБНАРУЖЕНИЯ ОТКРЫТИЯ" not in trace.render()
+
+
 def test_bid_trace_summarizes_portal_connections_and_measured_file_transfer():
     trace = gz_timing.BidTrace()
     event = gz_timing.TraceEvent

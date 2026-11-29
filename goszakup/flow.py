@@ -164,6 +164,7 @@ _MAX_RESAVES = 3
 # to the preceding stage. No need to poll while a useful read is in flight.
 _LOTS_READ_DELAY_S = 0.35
 _PRICE_READ_DELAY_S = 0.55
+_PREPARED_PRICE_MAX_AGE_S = 5.0
 
 # Pages read before the price stage, kept for one retrospective check: does any
 # of them already name the lot point ids (see _report_early_lp_ids)?
@@ -735,6 +736,7 @@ async def submit_bid(
     gz_client: Optional[GoszakupClient] = None,
     on_open=None,
     poll_ready=None,  # /schedule manages session health while waiting for the opening
+    prepared_price: PreparedPricePage | None = None,
 ) -> SubmissionState:
     # Each run is a fresh attempt (create_application makes a NEW app id), so
     # start clean — don't let a previous attempt's error/step/app_id bleed in
@@ -893,12 +895,17 @@ async def submit_bid(
         app_lot_map: dict = {}
         fetched_price_page = None
         price_watch: Optional[_PricePageWatch] = None
+        handed_off_price_watch = False
         if params.resume_app_id:
             app_id = str(params.resume_app_id)
             state.application_id = app_id
             state.step = "resume_price"
             state_store.save(state)
             skip_docs = True
+            if prepared_price is not None:
+                price_watch = await prepared_price._take(gz, params.announce_id, app_id)
+                if price_watch is not None:
+                    stack.push_async_callback(price_watch.aclose)
             log.info("flow.resume_app_id", app_id=app_id,
                      reason="skip create/lots/docs → gamma+submit")
         else:
@@ -1072,12 +1079,18 @@ async def submit_bid(
                     gz, ns, params, app_id, app_lot_map, base_url,
                     save_ops, msg, level, docs_titles)
 
-            # The price page is the first thing needed after docs_next: read it
-            # while docs_next is in flight (never when the bid stops here).
-            if (params.hedged_reads and not params.stop_after_docs
+            # Reuse this read after docs_next, including when a scheduled bid
+            # hands the accepted draft to the separate price phase.
+            share_price_watch = prepared_price is not None and gz_client is not None
+            if (params.hedged_reads and (not params.stop_after_docs or share_price_watch)
                     and isinstance(gz, GoszakupClient)):
                 price_watch = _PricePageWatch(gz, params.announce_id, app_id)
-                stack.push_async_callback(price_watch.aclose)
+
+                async def _close_price_watch(watch: _PricePageWatch) -> None:
+                    if not handed_off_price_watch:
+                        await watch.aclose()
+
+                stack.push_async_callback(_close_price_watch, price_watch)
             body, accepted, message = await _docs_next_until_accepted(
                 gz, params.announce_id, app_id, on_reject=_resave_cb, watch=price_watch)
             if not accepted:
@@ -1091,6 +1104,9 @@ async def submit_bid(
             state.step = "docs_ready"
             _mark(state, "docs_ready")
             state_store.save(state)
+            if prepared_price is not None and price_watch is not None:
+                await prepared_price._hold(price_watch)
+                handed_off_price_watch = True
             return state
 
         price_cache_key = None
@@ -1283,6 +1299,33 @@ async def _presign_tech_spec(gz, ns, params, doc_id, sig_cache) -> None:
         log.info("flow.presign.failed", error_type=type(exc).__name__)
 
 
+class PreparedPricePage:
+    """Own a read between the prepare and resume calls of one scheduled bid."""
+
+    def __init__(self):
+        self._watch: _PricePageWatch | None = None
+        self._held_at = 0.0
+
+    async def _hold(self, watch: _PricePageWatch) -> None:
+        await self.aclose()
+        self._watch = watch
+        self._held_at = _clock()
+
+    async def _take(self, gz, announce_id: str, app_id: str) -> _PricePageWatch | None:
+        watch, self._watch = self._watch, None
+        if watch is not None:
+            if (_clock() - self._held_at <= _PREPARED_PRICE_MAX_AGE_S
+                    and watch.matches(gz, announce_id, app_id)):
+                return watch
+            await watch.aclose()
+        return None
+
+    async def aclose(self) -> None:
+        watch, self._watch = self._watch, None
+        if watch is not None:
+            await watch.aclose()
+
+
 class _PricePageWatch:
     """One read of the price page that overlaps the first ajax_docs_next.
 
@@ -1321,6 +1364,9 @@ class _PricePageWatch:
     def poll_accepted(self) -> None:
         if self._read is not None:
             self._read.stop()
+
+    def matches(self, gz, announce_id: str, app_id: str) -> bool:
+        return self._gz is gz and self._announce_id == announce_id and self._app_id == app_id
 
     def early(self) -> Optional[asyncio.Future]:
         return _early_result(self._read)

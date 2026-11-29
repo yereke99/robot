@@ -53,7 +53,7 @@ from ...client import GoszakupClient, PORTAL_LOGIN_URL, PortalLoginRequired, Ses
 from ...flow import AtagosBidParams, BeneficiaryInfo
 from ...local_signer import LocalSigner
 from ...state import StateStore
-from ...timing import BidTrace, current_trace, poll_interval_s
+from ...timing import BidTrace, current_trace, poll_interval_s, trace_mark
 
 log = structlog.get_logger("scheduled")
 
@@ -239,6 +239,8 @@ async def _warmup_one(ctx: BotContext, tender: ScheduledTender,
 # Максимальное время ожидания открытия тендера (poll). Warmup начинается за
 # 5 мин до T0 — даём запас если открытие чуть позже расписания.
 POST_T0_WAIT_S = 300  # 5 минут
+EARLY_OPEN_POLL_INTERVAL_S = 5.0
+FAST_OPEN_POLL_LEAD_S = 15.0
 SESSION_KEEPALIVE_S = 60
 SESSION_FINAL_CHECK_LEAD_S = 15
 SESSION_CHECK_TIMEOUT_S = 5.0
@@ -402,14 +404,17 @@ class _ScheduledSession:
                 self.gz.sync_cookies_to(self.ctx.gz_client)
             self._session_ok()
 
-    async def _poll_once(self, duration: float) -> bool:
+    async def _poll_once(self, duration: float, *, fast: bool) -> bool:
         # Wake immediately on a confirmed /cookie update, even if the old
         # session's create page only says 404 rather than redirecting to login.
         changed = self.credential_event
+        interval = poll_interval_s(self.ctx.config.raw)
+        options = {} if fast else {"max_inflight": 1}
         ready = asyncio.create_task(self.gz.poll_announce_ready(
             self.tender.announce_id,
-            interval_s=poll_interval_s(self.ctx.config.raw),
+            interval_s=interval if fast else max(interval, EARLY_OPEN_POLL_INTERVAL_S),
             max_wait_s=duration,
+            **options,
         ))
         update = asyncio.create_task(changed.wait())
         try:
@@ -441,10 +446,14 @@ class _ScheduledSession:
             now = time.monotonic()
             boundary = min(self.deadline, self._check_boundary(now))
             if poll_open:
+                fast_from = self.t0 - FAST_OPEN_POLL_LEAD_S
+                fast = now >= fast_from
+                if not fast:
+                    boundary = min(boundary, fast_from)
                 if boundary <= now:
                     continue
                 try:
-                    ready = await self._poll_once(boundary - now)
+                    ready = await self._poll_once(boundary - now, fast=fast)
                 except PortalLoginRequired:
                     self.legacy_attempted = True  # don't retry the retired auth route
                     self._session_expired()
@@ -454,6 +463,7 @@ class _ScheduledSession:
                     continue
                 else:
                     if ready:
+                        trace_mark("schedule_open_detected")
                         self._session_ok()
                         return
             else:
@@ -610,6 +620,7 @@ async def _prepare_one(ctx: BotContext, tender: ScheduledTender,
             tz_sig_cache=ctx.tz_sig_cache,
             on_open=_on_open,
             poll_ready=poll_ready,
+            prepared_price=warmed.get("prepared_price"),
         )
         if state.step == "docs_ready" and state.application_id:
             warmed["app_id"] = state.application_id
@@ -688,6 +699,7 @@ async def _fire_one(ctx: BotContext, tender: ScheduledTender,
             reuse_doc_pool=([] if resume_app_id else warmed["doc_pool"]),
             tz_sig_cache=ctx.tz_sig_cache,
             poll_ready=poll_ready,
+            prepared_price=warmed.get("prepared_price"),
         )
         if state.step == "submit_declined":
             return state.step, "подача отменена вами (черновик готов, можно подать вручную)"
@@ -724,6 +736,7 @@ async def _run_scheduled(ctx: BotContext, tenders: list[ScheduledTender],
         # Starting the timer at phase 2 omitted documents completed after T0.
         # Later wall-clock adjustments must not change the elapsed measurement.
         scheduled_t0_mono = time.monotonic() + (tender.t0 - now).total_seconds()
+        trace_mark("schedule_t0", monotonic_s=scheduled_t0_mono)
         warmup_at = tender.t0 - timedelta(seconds=WARMUP_LEAD_S)
         t0_str = tender.t0.strftime("%H:%M:%S")
 
@@ -779,10 +792,15 @@ async def _run_scheduled(ctx: BotContext, tenders: list[ScheduledTender],
             session = _ScheduledSession(ctx, tender, warmed, notify, scheduled_t0_mono, deadline)
             try:
                 if fast_t0:
+                    prepared_price = flow_repairs.PreparedPricePage()
+                    stack.push_async_callback(prepared_price.aclose)
+                    warmed["prepared_price"] = prepared_price
                     t_prep = time.monotonic()
                     async with AsyncExitStack() as writes:
                         async def _prepare_at_open():
+                            nonlocal t_prep
                             await session.wait_for_write(writes, scheduled_t0_mono, poll_open=True)
+                            t_prep = time.monotonic()
 
                         ok_prep, prep_msg = await _prepare_one(
                             ctx, tender, warmed, chat_id, bot,
@@ -858,7 +876,8 @@ async def _run_scheduled(ctx: BotContext, tenders: list[ScheduledTender],
                 result = (f"❌ <b>#{tender.announce_id}</b> — ошибка:\n"
                           f"<code>{escape(detail[:300])}</code>")
             phase = "фаза подготовки" if status == "dry_run_complete" else "фаза подачи"
-            notify(f"{result}\n⏱ {elapsed}с от T0 ({mode}); {phase}: {phase2_elapsed}с")
+            phase_suffix = " после готовности документов" if app_id else ""
+            notify(f"{result}\n⏱ {elapsed}с от T0 ({mode}); {phase}: {phase2_elapsed}с{phase_suffix}")
             return status, detail if status in ("public_ok", "dry_run_complete") else app_id, elapsed
 
     async def _handle_with_notifications(tender: ScheduledTender):

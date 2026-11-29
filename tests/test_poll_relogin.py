@@ -92,6 +92,25 @@ async def test_poll_relogin_failure_is_fatal(monkeypatch):
     await gz.aclose()
 
 
+async def test_poll_window_ends_before_the_next_slow_interval(monkeypatch):
+    cancelled = asyncio.Event()
+
+    async def stalled_get(*args, **kwargs):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    async with GoszakupClient() as gz:
+        monkeypatch.setattr(gz._http, "get", stalled_get)
+        with pytest.raises(TimeoutError, match="приём заявок не открылся"):
+            await asyncio.wait_for(
+                gz.poll_announce_ready("17051323", interval_s=5, max_wait_s=0.05),
+                timeout=1,
+            )
+    assert cancelled.is_set()
+
+
 # --- relogin race fix: the multi-step login must run on an ISOLATED clone --------
 # Bug: during an in-poll relogin the poll loop keeps firing probes on the shared
 # gz._http; a probe 302-ing to /user/login Set-Cookies a fresh ci_session and

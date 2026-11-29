@@ -87,6 +87,13 @@ class TraceEvent(NamedTuple):
 
 _HTTP_METHODS = {"GET", "POST", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"}
 _FINAL_MARKS = {"public_done", "dry_run_complete", "docs_ready", "bid_finished"}
+_SCHEDULE_MILESTONES = (
+    ("schedule_open_detected", "открытие обнаружено"),
+    ("docs_ready", "черновик готов"),
+    ("gamma_start", "начало шифрования"),
+    ("public_start", "начало запроса публикации"),
+    ("public_done", "ответ портала"),
+)
 
 
 def _http_elapsed(events: list[TraceEvent], start: float, end: float) -> float:
@@ -176,15 +183,28 @@ class BidTrace:
             self.logs.append((time.monotonic() - self.t0, level, text))
 
     def mark(self, phase: str) -> None:
-        self.marks.append((time.monotonic() - self.t0, phase))
+        self.mark_at(phase, monotonic_s=time.monotonic())
+
+    def mark_at(self, phase: str, *, monotonic_s: float) -> None:
+        """Record an absolute monotonic timestamp, including a planned future T0."""
+        self.marks.append((monotonic_s - self.t0, phase))
 
     def _events(self) -> list[TraceEvent]:
         # The first five fields are the original event format.
         return [event if isinstance(event, TraceEvent) else TraceEvent(*event)
                 for event in self.events]
 
-    def _phases(self, origin: float, end: float) -> list[tuple[str, float, float, int]]:
-        marks = dict((name, when) for when, name in self.marks)
+    def _phase_marks(self) -> dict[str, float]:
+        marks: dict[str, float] = {}
+        for when, name in self.marks:
+            if name in {"t0", "schedule_open_detected"}:
+                marks.setdefault(name, when)
+            else:
+                marks[name] = when
+        return marks
+
+    def _phases(self, origin: float, end: float,
+                marks: dict[str, float]) -> list[tuple[str, float, float, int]]:
         phases = []
         for name, begin, finish, limit in (
             ("Заявка и лоты", "t0", "lots_done", 5),
@@ -196,8 +216,8 @@ class BidTrace:
             right = marks.get(finish, end)
             if left is not None and right > left:
                 # On a failure, show only the phase that was actually started.
-                if name == "Заявка и лоты" and (
-                    "resume_price" in marks or "gamma_start" in marks and finish not in marks
+                if name == "Заявка и лоты" and finish not in marks and (
+                    "resume_price" in marks or "gamma_start" in marks
                 ):
                     continue
                 phases.append((name, left, right, limit))
@@ -206,21 +226,29 @@ class BidTrace:
     def render_summary(self, *, max_chars: int = 1800) -> str:
         """Plain text for the final status. Durations of parallel requests overlap."""
         events = self._events()
-        if not events or max_chars <= 0:
-            return ""
-        origin = next((when for when, phase in self.marks if phase == "t0"), 0.0)
+        marks = self._phase_marks()
+        timeline = ""
+        planned = marks.get("schedule_t0")
+        if planned is not None:
+            milestones = [f"{label} {marks[phase] - planned:+.2f} с"
+                          for phase, label in _SCHEDULE_MILESTONES if phase in marks]
+            if milestones:
+                timeline = "От планового T0 · " + " · ".join(milestones)
+        if not events:
+            return timeline if len(timeline) <= max_chars else ""
+        origin = marks.get("t0", 0.0)
         end = next((when for when, phase in reversed(self.marks) if phase in _FINAL_MARKS),
                    max(event.start + event.duration for event in events))
         current = [event for event in events if origin <= event.start < end]
         requests = [event for event in events if event.kind in _HTTP_METHODS
                     and event.start < end and event.start + event.duration > origin]
         if not current and not requests:
-            return ""
+            return timeline if len(timeline) <= max_chars else ""
         duration = _http_elapsed(requests, origin, end)
-        lines = [f"HTTP после старта подачи · {len(requests)} зап. · {duration:.2f} с без двойного счёта"]
+        lines = [timeline] if timeline else []
+        lines.append(f"HTTP после старта подачи · {len(requests)} зап. · {duration:.2f} с без двойного счёта")
         lines.extend(_network_lines([event for event in requests if event.start >= origin]))
         polls = [event for event in requests if "/ajax_docs_next/" in event.name + "/"]
-        marks = {name: when for when, name in self.marks}
         if "public_start" in marks and "public_done" not in marks:
             lines.append(f"Начало запроса публикации · {marks['public_start'] - origin:.2f} с · "
                          "ответ портала не получен")
@@ -231,7 +259,7 @@ class BidTrace:
                           if event.kind == "wait" and event.name == "Повтор проверки подписей")
             lines.append(f"Проверка подписей · {check_end - check_start:.2f} с · "
                          f"{len(polls)} POST · паузы {retry_s:.2f} с")
-        for phase, start, finish, limit in self._phases(origin, end):
+        for phase, start, finish, limit in self._phases(origin, end, marks):
             phase_events = [event for event in current if start <= event.start < finish]
             if not phase_events:
                 continue
@@ -275,14 +303,15 @@ class BidTrace:
 
     def render(self, *, title: str = "", runtime: str = "") -> str:
         events = self._events()
-        opened = next((t for t, name in self.marks if name == "t0"), None)
+        marks = self._phase_marks()
+        scheduled = "schedule_t0" in marks
+        opened = marks.get("schedule_open_detected") if scheduled else marks.get("t0")
         base = opened if opened is not None else 0.0
         origin = "обнаружения открытия" if opened is not None else "старта"
         lines = [title or self.label,
                  time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(self.wall0)), ""]
         if runtime:
             lines.extend(["СРЕДА ЗАПУСКА", runtime, "Запросы портала выполняет Python/httpx", ""])
-        marks = {name: at for at, name in self.marks}
         public_start = marks.get("public_start")
         public_done = marks.get("public_done")
         if public_start is not None and public_done is not None:
@@ -296,7 +325,13 @@ class BidTrace:
             lines.extend([f"ДО ОБНАРУЖЕНИЯ ОТКРЫТИЯ · {len(before)} HTTP-запросов · "
                           f"{_http_elapsed(before, 0.0, base):.2f} с без двойного счёта", ""])
         lines.append(f"ЭТАПЫ (сек от {origin})")
-        lines.extend(f"{t - base:8.2f}  {name}" for t, name in self.marks)
+        first_flow_start = True
+        for at, name in sorted(self.marks, key=lambda entry: entry[0]):
+            if name == "t0":
+                if scheduled or not first_flow_start:
+                    name = "flow_start"
+                first_flow_start = False
+            lines.append(f"{at - base:8.2f}  {name}")
         lines.extend(["", f"ОПЕРАЦИИ · старт от {origin}, полная длительность, тип, статус, маршрут",
                       "HTTP · время до заголовков, время и размер тела до распаковки"])
         for event in sorted(events, key=lambda entry: entry.start):
@@ -362,7 +397,10 @@ def trace_event(kind: str, name: str, started_mono: float, status="") -> None:
     emit_runtime_event(kind, name, started_mono, status)
 
 
-def trace_mark(phase: str) -> None:
+def trace_mark(phase: str, *, monotonic_s: float | None = None) -> None:
     trace = current_trace.get()
     if trace is not None:
-        trace.mark(phase)
+        if monotonic_s is None:
+            trace.mark(phase)
+        else:
+            trace.mark_at(phase, monotonic_s=monotonic_s)

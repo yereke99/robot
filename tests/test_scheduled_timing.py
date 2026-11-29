@@ -91,7 +91,8 @@ def _new_session(monkeypatch, clock, *, t0_after=300.0, deadline_after=600.0):
 
 
 async def _run_scenario(monkeypatch, *, docs_done_at, fire_status="public_ok",
-                        wall_jump=0, block_notifications=False, prepare_auth_error=False):
+                        wall_jump=0, block_notifications=False, prepare_auth_error=False,
+                        open_at=2, preparation_elapsed=None):
     clock = _Clock()
     messages = []
     events = []
@@ -107,7 +108,13 @@ async def _run_scenario(monkeypatch, *, docs_done_at, fire_status="public_ok",
     async def warmup(ctx, tender, stack):
         events.append("warmup")
         clock.elapsed += 2
-        return {"gz": _Portal(), "credential_event": ctx.portal_session_changed, "doc_pool": []}
+        portal = _Portal()
+
+        async def opening(*args, **kwargs):
+            clock.elapsed = open_at
+
+        portal.poll_announce_ready.side_effect = opening
+        return {"gz": portal, "credential_event": ctx.portal_session_changed, "doc_pool": []}
 
     async def prepare(ctx, tender, warmed, chat_id, bot, **kwargs):
         events.append("prepare")
@@ -148,6 +155,9 @@ async def _run_scenario(monkeypatch, *, docs_done_at, fire_status="public_ok",
     if not prepare_auth_error:
         expected.append(("fire", {"resume_app_id": "app-123", "pre_t0_poll": False}))
     assert events == expected
+    if preparation_elapsed is not None:
+        ready = next(message for message in messages if "документы готовы" in message)
+        assert f"<code>app-123</code>, {preparation_elapsed}с" in ready
     return messages[-1]
 
 
@@ -157,6 +167,13 @@ async def test_scheduled_timing_counts_documents_after_t0(monkeypatch, fire_stat
     message = await _run_scenario(monkeypatch, docs_done_at=36, fire_status=fire_status)
     assert "9.0с от T0" in message
     assert "фаза подачи: 3.0с" in message
+
+
+async def test_scheduled_preparation_notification_excludes_waiting_for_open(monkeypatch):
+    message = await _run_scenario(
+        monkeypatch, open_at=34, docs_done_at=36, preparation_elapsed=2.0,
+    )
+    assert "9.0с от T0" in message
 
 
 @pytest.mark.parametrize("fire_status", ["public_ok", "public_error"])
@@ -198,6 +215,7 @@ async def test_scheduled_checks_cabinet_each_minute_and_before_t0(monkeypatch):
     clock = _Clock()
     ctx, portal, messages, session = _new_session(monkeypatch, clock)
     profile_times = []
+    poll_windows = []
 
     async def probe(gz, *, timeout_s):
         assert gz is portal and 0 < timeout_s <= 5
@@ -205,9 +223,10 @@ async def test_scheduled_checks_cabinet_each_minute_and_before_t0(monkeypatch):
         profile_times.append(clock.elapsed)
         return "active"
 
-    async def poll(announce_id, *, interval_s, max_wait_s):
+    async def poll(announce_id, *, interval_s, max_wait_s, max_inflight=3):
         assert not ctx.bid_lock.locked()
         assert announce_id == "17058849" and interval_s > 0
+        poll_windows.append((clock.elapsed, clock.elapsed + max_wait_s, interval_s, max_inflight))
         if clock.elapsed + max_wait_s < 300:
             clock.elapsed += max_wait_s
             # An ambiguous 404 is just not-ready during this polling interval.
@@ -222,6 +241,10 @@ async def test_scheduled_checks_cabinet_each_minute_and_before_t0(monkeypatch):
         assert clock.elapsed == 300
     assert not ctx.bid_lock.locked()
     assert profile_times == [0, 60, 120, 180, 240, 285]
+    assert poll_windows == [
+        (0, 60, 5.0, 1), (60, 120, 5.0, 1), (120, 180, 5.0, 1),
+        (180, 240, 5.0, 1), (240, 285, 5.0, 1), (285, 345, 0.2, 3),
+    ]
     assert not messages
 
 
