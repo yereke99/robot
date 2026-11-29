@@ -363,13 +363,16 @@ async def _enter_bid_flow(
     context.user_data["conversation_active"] = True
     context.user_data["announce_id"] = announce_id
 
-    msg = await update.effective_chat.send_message(
-        f"🔍 Принял <code>{announce_id}</code>. Проверяю сессию…",
-        parse_mode="HTML",
+    msg, cookie_fresh = await asyncio.gather(
+        update.effective_chat.send_message(
+            f"🔍 Принял <code>{announce_id}</code>. Проверяю сессию…",
+            parse_mode="HTML",
+        ),
+        _is_cookie_fresh(ctx),
     )
 
     # Step 1: verify active session.
-    if not await _is_cookie_fresh(ctx):
+    if not cookie_fresh:
         await msg.edit_text(
             "❌ <b>Сессия Goszakup не авторизована или устарела.</b>\n\n"
             "Текущая кука <code>ci_session</code> не дает доступ к кабинету (портал перенаправляет на страницу входа).\n\n"

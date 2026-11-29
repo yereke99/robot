@@ -33,6 +33,30 @@ def test_invalid_poll_interval_is_rejected(value):
         poll_interval_s({"defaults": {"poll_interval_ms": value}})
 
 
+async def test_bid_checks_session_while_sending_initial_telegram_message(monkeypatch):
+    started = asyncio.Event()
+    message = SimpleNamespace(edit_text=AsyncMock())
+    discover = AsyncMock()
+    ctx = SimpleNamespace(gz_client=SimpleNamespace(discover_announce_lots=discover))
+
+    async def verify_session(_):
+        started.set()
+        return False
+
+    async def send_message(*args, **kwargs):
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        return message
+
+    monkeypatch.setattr(bid, "_is_cookie_fresh", verify_session)
+    update = SimpleNamespace(effective_chat=SimpleNamespace(send_message=send_message))
+    context = SimpleNamespace(application=SimpleNamespace(bot_data={"ctx": ctx}), user_data={})
+    await bid._enter_bid_flow(update, context, announce_id="17990377")
+
+    discover.assert_not_awaited()
+    message.edit_text.assert_awaited_once()
+    assert not context.user_data
+
+
 @pytest.fixture
 def fake_tumar(monkeypatch):
     class FakeTumar:

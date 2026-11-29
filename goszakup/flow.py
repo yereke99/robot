@@ -909,15 +909,6 @@ async def submit_bid(
             log.info("flow.resume_app_id", app_id=app_id,
                      reason="skip create/lots/docs → gamma+submit")
         else:
-            file_check = None
-            beneficiary_file_id = str(getattr(beneficiary, "id_file_id", "") or "")
-            if (doc_pool and isinstance(gz, GoszakupClient) and gz.get_cookie("ci_session")
-                    and beneficiary_file_id.isascii() and beneficiary_file_id.isdecimal()
-                    and any(spec.kind == "beneficiary" for spec in params.doc_plan)):
-                file_check = asyncio.create_task(_precheck_beneficiary_file(gz, int(beneficiary_file_id)))
-                stack.push_async_callback(_cancel_task, file_check)
-                log.info("flow.beneficiary.early_check_started")
-
             # === create / lots ===
             # Keep the extra draft-ID probe separate from later stage reads.
             hedged = bool(params.hedged_reads) and isinstance(gz, GoszakupClient)
@@ -937,6 +928,20 @@ async def submit_bid(
             _mark(state, "created")
             state_store.save(state)
             log.info("flow.created", app_id=app_id)
+
+            # Creating the application (including the draft-ID lookup) can rotate
+            # ci_session. Start the file check with the confirmed draft's session
+            # and overlap it with the two remaining lot requests.
+            file_check = None
+            file_check_session = (
+                gz.get_cookie("ci_session") if doc_pool and isinstance(gz, GoszakupClient) else None
+            )
+            beneficiary_file_id = str(getattr(beneficiary, "id_file_id", "") or "")
+            if (file_check_session and beneficiary_file_id.isascii() and beneficiary_file_id.isdecimal()
+                    and any(spec.kind == "beneficiary" for spec in params.doc_plan)):
+                file_check = asyncio.create_task(_precheck_beneficiary_file(gz, int(beneficiary_file_id)))
+                stack.push_async_callback(_cancel_task, file_check)
+                log.info("flow.beneficiary.early_check_started")
 
             # === add_lots + lots_next FIRST (server requires them before doc generation) ===
             add_lots_reply = await gz.add_lots(params.announce_id, app_id, params.tender_lot_ids)
@@ -1001,7 +1006,8 @@ async def submit_bid(
                 if spec.kind == "beneficiary" and beneficiary.id_file_id:
                     # This check needs only the existing file ID. The attachment
                     # still waits for the application's lot IDs.
-                    if file_check is not None:
+                    if (file_check is not None
+                            and file_check_session == sib.get_cookie("ci_session") == gz.get_cookie("ci_session")):
                         checked_session = await asyncio.shield(file_check)
                         checked_beneficiary_file = bool(
                             checked_session
